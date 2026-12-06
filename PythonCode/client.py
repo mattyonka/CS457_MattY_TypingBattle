@@ -26,7 +26,8 @@ how to play:
   The faster correct typist wins the round and damages the other player
   based on how much slower they were (1-50 damage). Ties do no damage.
   Both players start with 100 health; reach 0 and you lose.
-  Type /quit at any time to leave the game.
+  Type /quit at any time to leave the game (this is the ONLY thing that
+  forfeits; Ctrl-C, closing the window or losing the network do not).
   If your connection drops, the client retries for 60 seconds and the game
   waits for you. If you close the client, start it again with the same
   -i/-p within 60 seconds to rejoin your game.
@@ -95,10 +96,17 @@ class Client:
             self.sock.sendall((json.dumps(msg) + "\n").encode("utf-8"))
 
     def quit(self):
+        """Deliberate forfeit (/quit only): tell the server, which ends the game."""
         try:
             self.send("QUIT", {"message": "QUIT"})
         except OSError:
             pass
+        self.done = True
+
+    def disconnect(self):
+        """Leave WITHOUT sending QUIT (Ctrl-C, Ctrl-D/Z, ...). The server sees a
+        dropped connection and holds the game for the 60 second grace period;
+        run the client again to rejoin. The socket is closed on the way out."""
         self.done = True
 
     def keyboard_loop(self):
@@ -107,8 +115,9 @@ class Client:
             line = sys.stdin.readline()
             if self.done:
                 break
-            if line == "":  # EOF (Ctrl-D / Ctrl-Z)
-                self.quit()
+            if line == "":  # EOF (Ctrl-D / Ctrl-Z): a disconnect, not a forfeit
+                print("\nInput closed - disconnecting. Rejoin within 60 seconds to keep your game.")
+                self.disconnect()
                 break
             text = line.rstrip("\r\n")
             if text.strip().lower() == "/quit":
@@ -220,8 +229,10 @@ def main():
                 break
             client.attach(new_sock)
     except KeyboardInterrupt:
-        print()
-        client.quit()
+        # Ctrl-C is a disconnect, not a forfeit: no QUIT is sent, so the server
+        # keeps the game for the grace period and waits for us to come back.
+        print("\nDisconnected. Run the client again within 60 seconds to rejoin your game.")
+        client.disconnect()
     finally:
         try:
             client.sock.close()
