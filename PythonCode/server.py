@@ -11,6 +11,13 @@ needed. Messages are newline-delimited JSON over TCP.
 
 Lifecycle: WAITING_FOR_PLAYERS -> (2 CONNECTs) -> BETWEEN/ROUND loop ->
 GAME_OVER -> clean up (close both sockets) -> WAITING_FOR_PLAYERS.
+
+Reconnect: if a player's connection drops (or their client closes) mid-game,
+the game is PAUSED and their slot is held for GRACE_PERIOD seconds with all
+game state (health, round, prompt, answers) intact. A new CONNECT during that
+window takes over the held slot and the game resumes. If the window expires,
+the missing player is dropped and the opponent wins. An explicit QUIT is a
+forfeit and never gets a grace period.
 """
 import argparse
 import json
@@ -26,6 +33,7 @@ TIE_THRESHOLD_PCT = 1.0  # less than 1% slower counts as a tie (no damage)
 ROUND_TIMEOUT = 30.0     # seconds before an unanswered round is resolved
 ROUND_DELAY = 3.0        # pause between rounds / before the first prompt
 MAX_LINE = 65536         # drop clients that send absurdly long lines
+GRACE_PERIOD = 60.0      # seconds a disconnected player has to reconnect
 
 PROMPTS = [
     "The quick brown fox jumps over the lazy dog.",
@@ -78,6 +86,8 @@ class Server:
         self.round_no = 0
         self.round_start = 0.0
         self.next_round_at = 0.0
+        self.grace = {}        # slot -> monotonic deadline for reconnecting
+        self.paused_at = None  # monotonic time the game was paused, or None
 
     # ------------------------------------------------------------ networking
     def start(self):
@@ -91,6 +101,8 @@ class Server:
 
     def next_timeout(self):
         mono = time.monotonic()
+        if self.grace:  # game paused: only the reconnect deadlines matter
+            return max(0.0, min(self.grace.values()) - mono)
         if self.state == "ROUND":
             return max(0.0, self.round_start + ROUND_TIMEOUT - mono)
         if self.state == "BETWEEN":
@@ -132,7 +144,7 @@ class Server:
         except OSError:
             data = b""
         if not data:
-            self.on_disconnect(conn)
+            self.on_disconnect(conn, lost=True)
             return
         if conn.close_after_flush:
             return  # we're finished with this client; ignore anything else
@@ -175,7 +187,7 @@ class Server:
             except (BlockingIOError, InterruptedError):
                 pass
             except OSError:
-                self.on_disconnect(conn)
+                self.on_disconnect(conn, lost=True)
                 return
         if not conn.outbuf and conn.close_after_flush:
             self.close_conn(conn)
@@ -228,6 +240,9 @@ class Server:
     def handle_connect(self, conn):
         if conn.player is not None:
             return
+        if self.grace and self.state in ("BETWEEN", "ROUND"):
+            self.handle_reconnect(conn)
+            return
         if self.state != "WAITING_FOR_PLAYERS" or None not in self.players:
             conn.close_after_flush = True
             self.send(conn, "ERROR", {"message": "Game is full. Try again later."})
@@ -242,6 +257,40 @@ class Server:
             return
         self.start_game()
 
+    def handle_reconnect(self, conn):
+        """A new connection takes over a slot held during the grace period."""
+        slot = min(self.grace, key=self.grace.get)  # longest-waiting slot first
+        del self.grace[slot]
+        self.players[slot] = conn
+        conn.player = slot
+        pid = f"Player_{slot + 1}"
+        log(f"Player {slot + 1} reconnected ({conn.addr[0]}:{conn.addr[1]})")
+        self.send(conn, "GAME_RESUME",
+                  f"Welcome back, Player {slot + 1}! Your game was saved.\n{self.scoreline()}",
+                  player_id=pid)
+        other = self.players[1 - slot]
+        self.send(other, "PLAYER_RECONNECTED", f"Player {slot + 1} is back.")
+        if self.grace:
+            self.send(conn, "PLAYER_DISCONNECTED",
+                      f"Player {2 - slot} is still disconnected. Waiting for them to reconnect...")
+            if self.state == "ROUND" and self.answers[slot] is None:
+                self.send(conn, "SEND_PROMPT", self.prompt, round=self.round_no)
+            return
+        # Everyone is back: resume. Shift the round clock by the pause so
+        # nobody is penalised for time the game was frozen.
+        now = time.monotonic()
+        paused_for = now - self.paused_at if self.paused_at is not None else 0.0
+        self.paused_at = None
+        if self.state == "ROUND":
+            self.round_start += paused_for
+            if self.answers[slot] is None:
+                self.send(conn, "SEND_PROMPT", self.prompt, round=self.round_no)
+        else:
+            self.next_round_at = now + ROUND_DELAY
+        log(f"Game resumed after {paused_for:.1f}s pause")
+        for c in self.players:
+            self.send(c, "PLAYER_RECONNECTED", "Both players are connected. Resuming game!")
+
     def start_game(self):
         log("Both players connected. Game is about to begin!")
         rules = ("Both players have connected.\n"
@@ -253,7 +302,7 @@ class Server:
         for i, c in enumerate(self.players):
             self.send(c, "GAME_START", rules, player_id=f"Player_{i + 1}")
         self.state = "BETWEEN"
-        self.next_round_at = time.monotonic() + 8.0
+        self.next_round_at = time.monotonic() + ROUND_DELAY
 
     def start_round(self):
         self.round_no += 1
@@ -285,6 +334,13 @@ class Server:
 
     def tick(self):
         mono = time.monotonic()
+        if self.grace:  # paused: round timers are frozen, check reconnect deadlines
+            expired = [s for s, d in self.grace.items() if mono >= d]
+            if expired:
+                p = min(expired, key=self.grace.get)
+                log(f"Player {p + 1} did not reconnect within {GRACE_PERIOD:.0f}s")
+                self.game_over(winner=1 - p, quit_by=p, timed_out=True)
+            return
         if self.state == "ROUND" and mono >= self.round_start + ROUND_TIMEOUT:
             log("Round timed out")
             self.resolve_round()
@@ -333,21 +389,28 @@ class Server:
         return (f"Player 1 Health: {self.health[0]}/{START_HEALTH} --- "
                 f"Player 2 Health: {self.health[1]}/{START_HEALTH}")
 
-    def game_over(self, winner, quit_by):
+    def game_over(self, winner, quit_by, timed_out=False):
         log(f"Game over. Player {winner + 1} wins" + (" (opponent quit)" if quit_by is not None else ""))
         players = list(self.players)
         for i, c in enumerate(players):
             if c is None:
                 continue
             if i == winner:
-                lead = "Your opponent quit. You win!" if quit_by is not None else "You win!"
+                if timed_out:
+                    lead = (f"Your opponent did not reconnect within "
+                            f"{GRACE_PERIOD:.0f} seconds. You win!")
+                elif quit_by is not None:
+                    lead = "Your opponent quit. You win!"
+                else:
+                    lead = "You win!"
             else:
                 lead = f"You lose! Player {winner + 1} wins."
             self.send_final(c, "GAME_OVER", {"message": f"{lead} \n\n{self.scoreline()}"})
         self.reset_game()  # CLEAN_UP -> WAITING_FOR_PLAYERS
 
-    def on_disconnect(self, conn):
-        """Handles QUIT, closed sockets and socket errors."""
+    def on_disconnect(self, conn, lost=False):
+        """Handles QUIT (lost=False: forfeit) and dropped connections
+        (lost=True: hold the slot for GRACE_PERIOD seconds mid-game)."""
         if conn.closed:
             return
         p = conn.player
@@ -355,8 +418,17 @@ class Server:
         self.close_conn(conn)
         if p is None or self.players[p] is not conn:
             return
-        log(f"Player {p + 1} left")
         self.players[p] = None
+        if in_game and lost:
+            log(f"Player {p + 1} disconnected - holding slot for {GRACE_PERIOD:.0f}s")
+            if self.paused_at is None:
+                self.paused_at = time.monotonic()
+            self.grace[p] = time.monotonic() + GRACE_PERIOD
+            self.send(self.players[1 - p], "PLAYER_DISCONNECTED",
+                      f"Player {p + 1} disconnected. Game paused - waiting up to "
+                      f"{GRACE_PERIOD:.0f} seconds for them to reconnect...")
+            return
+        log(f"Player {p + 1} left")
         if in_game:
             self.game_over(winner=1 - p, quit_by=p)
         # else: they left the lobby; their slot is free for a new player
