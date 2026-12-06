@@ -5,24 +5,31 @@ Usage:
     python3 client.py -h
     python3 client.py -i example.server.com -p 8080
 
-Uses selectors to watch the server socket and the keyboard at the same time,
-so server messages show up even while you are typing. Linux/macOS terminals
-(the lab nodes) are supported; selecting on stdin does *NOT* work on Windows.
+Uses selectors to watch the server socket, while a small background thread
+reads the keyboard. (Windows cannot select() on stdin, so a thread keeps the
+client working on Windows, Linux and macOS alike.)
 """
 import argparse
 import json
 import selectors
 import socket
 import sys
+import threading
 import time
+
+RECONNECT_WINDOW = 60.0   # keep trying to rejoin for this many seconds
+RECONNECT_INTERVAL = 2.0  # seconds between attempts
 
 HELP_EPILOG = """\
 how to play:
   Each round the server sends a phrase. Type it exactly and press Enter.
-  The faster correct typer wins the round and damages the other player
+  The faster correct typist wins the round and damages the other player
   based on how much slower they were (1-50 damage). Ties do no damage.
   Both players start with 100 health; reach 0 and you lose.
   Type /quit at any time to leave the game.
+  If your connection drops, the client retries for 60 seconds and the game
+  waits for you. If you close the client, start it again with the same
+  -i/-p within 60 seconds to rejoin your game.
 
 examples:
   python3 client.py -h
@@ -60,14 +67,32 @@ class Client:
         self.inbuf = b""
         self.player_id = "Unassigned"
         self.awaiting_input = False
-        self.done = False
+        self.done = False   # game finished or user quit: stop everything
+        self.lost = False   # connection dropped: try to reconnect
+        self.send_lock = threading.Lock()
+
+    def attach(self, sock):
+        """Swap in a freshly reconnected socket and re-register with the server."""
+        try:
+            self.sock.close()
+        except OSError:
+            pass
+        self.sock = sock
+        self.inbuf = b""
+        self.awaiting_input = False
+        self.lost = False
+        try:
+            self.send("CONNECT")
+        except OSError:
+            self.lost = True
 
     def send(self, msg_type, payload=None):
         msg = {"msg_type": msg_type, "player_id": self.player_id}
         if payload is not None:
             msg["payload"] = payload
         msg["timestamp"] = int(time.time())
-        self.sock.sendall((json.dumps(msg) + "\n").encode("utf-8"))
+        with self.send_lock:
+            self.sock.sendall((json.dumps(msg) + "\n").encode("utf-8"))
 
     def quit(self):
         try:
@@ -76,20 +101,27 @@ class Client:
             pass
         self.done = True
 
-    def on_keyboard(self):
-        line = sys.stdin.readline()
-        if line == "":  # EOF (Ctrl-D)
-            self.quit()
-            return
-        text = line.rstrip("\r\n")
-        if text.strip().lower() == "/quit":
-            print("You left the game.")
-            self.quit()
-        elif self.awaiting_input:
-            self.awaiting_input = False
-            self.send("PLAYER_INPUT", {"message": text})
-            print("Submitted! Waiting for the result...")
-        # otherwise there is no active prompt: ignore stray typing
+    def keyboard_loop(self):
+        """Runs in a background thread: read lines from the keyboard."""
+        while not self.done:
+            line = sys.stdin.readline()
+            if self.done:
+                break
+            if line == "":  # EOF (Ctrl-D / Ctrl-Z)
+                self.quit()
+                break
+            text = line.rstrip("\r\n")
+            if text.strip().lower() == "/quit":
+                print("You left the game.")
+                self.quit()
+            elif self.awaiting_input:
+                self.awaiting_input = False
+                try:
+                    self.send("PLAYER_INPUT", {"message": text})
+                    print("Submitted! Waiting for the result...")
+                except OSError:
+                    self.lost = True
+            # otherwise there is no active prompt: ignore stray typing
 
     def on_socket(self):
         try:
@@ -97,8 +129,10 @@ class Client:
         except OSError:
             data = b""
         if not data:
-            print("\nDisconnected from the server.")
-            self.done = True
+            if not self.done:
+                print("\nLost connection to the server.")
+                self.awaiting_input = False
+                self.lost = True
             return
         self.inbuf += data
         while b"\n" in self.inbuf and not self.done:
@@ -119,6 +153,8 @@ class Client:
             print(f"You are {self.player_id.replace('_', ' ')}. {body}")
         elif kind == "GAME_START":
             print(f"\n=== TYPING BATTLE: you are {self.player_id.replace('_', ' ')} ===\n{body}")
+        elif kind in ("GAME_RESUME", "PLAYER_DISCONNECTED", "PLAYER_RECONNECTED"):
+            print(f"\n*** {body} ***")
         elif kind == "SEND_PROMPT":
             print(f"\n--- Round {msg.get('round', '?')} --- type this exactly, then press Enter:\n\n    {body}\n")
             self.awaiting_input = True
@@ -136,43 +172,61 @@ class Client:
             print(f"\n[server error] {body}")
 
 
+def reconnect(args, client):
+    """Keep trying to reach the server for RECONNECT_WINDOW seconds."""
+    deadline = time.monotonic() + RECONNECT_WINDOW
+    print(f"Trying to reconnect for up to {RECONNECT_WINDOW:.0f} seconds (Ctrl-C to give up)...")
+    while time.monotonic() < deadline and not client.done:
+        try:
+            sock = socket.create_connection((args.host, args.port), timeout=5)
+            sock.settimeout(None)
+            print("Reconnected to the server.")
+            return sock
+        except OSError:
+            time.sleep(RECONNECT_INTERVAL)
+    return None
+
+
 def main():
     args = parse_args()
     try:
-        sock = socket.create_connection((args.host, args.port), timeout=5)
+        sock = socket.create_connection((args.host, args.port), timeout=10)
     except OSError as e:
         print(f"Could not connect to {args.host}:{args.port} - {e}", file=sys.stderr)
-        sys.exit(1)
-    except socket.gaierror as e:
-        print(f"[ERROR] Unable to resolve DNS hostname '{args.hostname}'.")
-        print(f"Please check your Cisco router DNS configuration ('ip dns server' / 'ip host') or verify domain spelling.")
         sys.exit(1)
     sock.settimeout(None)  # blocking socket is fine: we only recv when select says readable
     print(f"Connected to {args.host}:{args.port}.")
 
     client = Client(sock)
-    sel = selectors.DefaultSelector()
-    sel.register(sock, selectors.EVENT_READ, "socket")
-    sel.register(sys.stdin, selectors.EVENT_READ, "keyboard")
     try:
         client.send("CONNECT")
+        threading.Thread(target=client.keyboard_loop, daemon=True).start()
         while not client.done:
-            for key, _ in sel.select():
-                if key.data == "socket":
-                    client.on_socket()
-                else:
-                    client.on_keyboard()
-                if client.done:
-                    break
+            sel = selectors.DefaultSelector()
+            sel.register(client.sock, selectors.EVENT_READ)
+            try:
+                while not client.done and not client.lost:
+                    if sel.select(timeout=0.2):  # timeout lets us notice /quit promptly
+                        client.on_socket()
+            except OSError:
+                client.lost = not client.done
+            finally:
+                sel.close()
+            if client.done:
+                break
+            new_sock = reconnect(args, client)
+            if new_sock is None:
+                print("Could not reconnect. Giving up.")
+                break
+            client.attach(new_sock)
     except KeyboardInterrupt:
         print()
         client.quit()
-    except OSError as e:
-        print(f"Connection error: {e}", file=sys.stderr)
-
     finally:
-        sel.close()
-        sock.close()
+        try:
+            client.sock.close()
+        except OSError:
+            pass
 
 
 if __name__ == "__main__":
